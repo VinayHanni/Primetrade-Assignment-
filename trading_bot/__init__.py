@@ -1,9 +1,8 @@
 """
-Binance Futures Trading Bot - Production-ready trading application for Binance Futures Testnet.
+Binance Futures Trading Bot — Testnet order placement with validation and logging.
 """
 
 __version__ = "1.0.0"
-__author__ = "Trading Bot Team"
 
 from trading_bot.api_client import BinanceAPIClient, BinanceAPIError
 from trading_bot.order_service import OrderService

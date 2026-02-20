@@ -1,522 +1,128 @@
-# Architecture and Design Documentation
+# Architecture
 
-## System Overview
+## Overview
 
-The Binance Futures Trading Bot is built with a clean, modular architecture that separates concerns and follows SOLID principles.
+The bot is split into five modules. Each one has a single job, and they depend on each other in a clear chain:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     CLI Interface                           │
-│              (main.py → cli.py)                             │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-┌─────────────────────▼───────────────────────────────────────┐
-│                  Order Service Layer                        │
-│          (order_service.py - Business Logic)               │
-├─────────────────────┬───────────────────────────────────────┤
-│                     │                                       │
-│      ┌──────────────▼────────────────┐                      │
-│      │  Validation Module            │                      │
-│      │  (validation.py)              │                      │
-│      │  - Symbol validation          │                      │
-│      │  - Order type validation      │                      │
-│      │  - Price/qty validation       │                      │
-│      └───────────────────────────────┘                      │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-┌─────────────────────▼───────────────────────────────────────┐
-│                 API Client Layer                            │
-│         (api_client.py - HTTP Communication)               │
-├─────────────────────┬───────────────────────────────────────┤
-│                     │                                       │
-│      ┌──────────────▼────────────────┐                      │
-│      │  Logging System               │                      │
-│      │  (logger.py)                  │                      │
-│      │  - File logging               │                      │
-│      │  - Console output             │                      │
-│      │  - Rotating handlers          │                      │
-│      └───────────────────────────────┘                      │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-              ┌───────▼────────┐
-              │  Binance API   │
-              │   Testnet      │
-              └────────────────┘
+CLI  (cli.py)
+ └── OrderService  (order_service.py)
+      ├── InputValidator  (validation.py)
+      └── BinanceAPIClient  (api_client.py)
+           └── Logger  (logger.py)
 ```
 
-## Module Descriptions
+Everything flows top-down: the CLI parses user input, the order service validates and orchestrates, the API client talks to Binance, and the logger records what happened.
 
-### 1. CLI Module (cli.py)
+## Modules
 
-**Purpose**: Handles command-line user interface
-**Responsibilities**:
-- Parse command-line arguments
-- Create OrderRequest objects
-- Orchestrate order placement
-- Handle user errors and interrupts
+### 1. CLI (`cli.py`)
 
-**Key Classes**:
-- `TradingBotCLI`: Main CLI handler
+Handles command-line arguments with `argparse`. Builds an `OrderRequest` and hands it to `OrderService`. Also catches keyboard interrupts and argument errors so the program exits cleanly.
 
-**Key Methods**:
-- `create_parser()`: Build argument parser
-- `parse_args()`: Parse user input
-- `run()`: Execute trading operation
+### 2. Order Service (`order_service.py`)
 
-**Example Usage**:
-```python
-cli = TradingBotCLI()
-exit_code = cli.run()
-```
+This is where the main logic lives:
 
-### 2. Order Service Module (order_service.py)
+- **Validates** all inputs (symbol, side, type, quantity, price)
+- **Checks notional** — for MARKET orders, fetches the mark price and makes sure `qty × price ≥ 100 USDT`. If it's too low, rejects the order locally and suggests a minimum quantity.
+- **Calls the API client** to place the order
+- **Parses the response** into an `OrderResponse` dataclass for clean output
 
-**Purpose**: Business logic for order operations
-**Responsibilities**:
-- Coordinate validation
-- Format order requests
-- Handle order placement workflow
-- Parse API responses
-- Error handling and recovery
+Key classes:
+- `OrderRequest` — dataclass holding the order parameters
+- `OrderResponse` — dataclass holding the parsed API response
+- `OrderService` — ties everything together
 
-**Key Classes**:
-- `OrderRequest`: Data class for order parameters
-- `OrderResponse`: Data class for order results
-- `OrderService`: Order orchestration logic
+### 3. API Client (`api_client.py`)
 
-**Key Methods**:
-- `place_order()`: Place order with full validation
-- `validate_order_request()`: Comprehensive validation
-- `format_order_request()`: Display order summary
-- `get_order_status()`: Retrieve order details
+Handles all HTTP communication with Binance:
 
-**Validation Chain**:
-```
-OrderRequest → validate_order_request() → format_order_request() 
-    → place_order() → API call → OrderResponse
-```
+- **Signing**: adds `timestamp`, computes HMAC-SHA256 signature, attaches `X-MBX-APIKEY` header
+- **Request/Response**: sends the request and inspects the response before parsing — checks status code, Content-Type, empty body, and catches JSON decode errors
+- **Custom exception**: `BinanceAPIError` stores `status_code`, `url`, and `raw_body` so errors are easy to debug
 
-### 3. API Client Module (api_client.py)
+API endpoints used:
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/fapi/v1/order` | POST / GET / DELETE | Place, query, cancel orders |
+| `/fapi/v1/openOrders` | GET | List open orders |
+| `/fapi/v1/premiumIndex` | GET | Fetch mark price |
+| `/fapi/v1/exchangeInfo` | GET | Symbol info |
+| `/fapi/v2/account` | GET | Account balance |
+| `/fapi/v2/positionRisk` | GET | Current positions |
 
-**Purpose**: HTTP communication with Binance API
-**Responsibilities**:
-- Authenticate requests (HMAC-SHA256)
-- Construct and send HTTP requests
-- Parse JSON responses
-- Handle API errors and network failures
-- Implement retry logic (connections)
+### 4. Validation (`validation.py`)
 
-**Key Classes**:
-- `BinanceAPIClient`: Binance API wrapper
+Static validator methods that return `(is_valid: bool, error_message: str)`. Rules:
 
-**Key Methods**:
-- `place_order()`: Create order
-- `get_order()`: Retrieve order status
-- `cancel_order()`: Cancel existing order
-- `get_open_orders()`: List pending orders
-- `get_positions()`: Get current positions
+| Field | Constraints |
+|-------|-------------|
+| Symbol | 6–12 chars, alphanumeric, ends with USDT/BUSD/USDC |
+| Quantity | 0.001 – 999,999,999 |
+| Price | 0.00000001 – 9,999,999 |
+| Side | BUY or SELL |
+| Order type | MARKET, LIMIT, or STOP_MARKET |
+| Time in force | GTC, IOC, FOK, GTX |
 
-**API Endpoints Used**:
-- `POST /fapi/v1/order` - Place order
-- `GET /fapi/v1/order` - Get order status
-- `DELETE /fapi/v1/order` - Cancel order
-- `GET /fapi/v1/openOrders` - List open orders
-- `GET /fapi/v2/positionRisk` - Get positions
-- `GET /fapi/v1/exchangeInfo` - Get market info
+### 5. Logger (`logger.py`)
 
-**Authentication**:
-```
-Signature = HMAC_SHA256(secret, query_string)
-X-MBX-APIKEY: <api_key>
-```
+Sets up Python's `logging` module with two handlers:
+- **File**: DEBUG level, rotating at 10 MB with 5 backups → `logs/trading_bot_YYYYMMDD.log`
+- **Console**: INFO level, simpler format
 
-### 4. Validation Module (validation.py)
-
-**Purpose**: Input validation and constraints
-**Responsibilities**:
-- Validate symbols
-- Validate order sides and types
-- Validate quantities and prices
-- Enforce Binance constraints
-
-**Key Classes**:
-- `OrderType`: Enum for order types (MARKET, LIMIT, STOP_MARKET)
-- `OrderSide`: Enum for sides (BUY, SELL)
-- `InputValidator`: Static validation methods
-
-**Validation Rules**:
-- **Symbol**: 6-12 chars, alphanumeric, ends with USDT/BUSD/USDC
-- **Quantity**: 0.001 to 999,999,999
-- **Price**: 0.00000001 to 9,999,999
-- **Side**: BUY or SELL
-- **Order Type**: MARKET, LIMIT, or STOP_MARKET
-- **Time in Force**: GTC, IOC, FOK, GTX (LIMIT only)
-
-**Return Format**:
-```python
-(is_valid: bool, error_message: str)
-```
-
-### 5. Logger Module (logger.py)
-
-**Purpose**: Centralized logging configuration
-**Responsibilities**:
-- Configure file and console logging
-- Implement rotating file handlers
-- Manage log levels
-- Format log messages
-
-**Features**:
-- **File Handler**: DEBUG level, 10MB rotating
-- **Console Handler**: INFO level
-- **Format**: Timestamp, logger name, level, function, line, message
-- **Backup**: 5 rotating log files
-
-**Log Levels**:
-- **DEBUG**: API requests/responses, detailed flow
-- **INFO**: Order placement, status results
-- **ERROR**: Failures, exceptions
-
-### 6. Entry Point (main.py)
-
-**Purpose**: Application launcher
-**Responsibilities**:
-- Import CLI module
-- Execute main function
-- Handle exit codes
+Each module gets its own named logger via `get_logger(__name__)`.
 
 ## Request Flow
 
-### 1. User Input → CLI Parsing
 ```
-User Command
+User runs CLI command
     ↓
-ArgumentParser
+argparse parses args → OrderRequest
     ↓
-Parsed Args → OrderRequest
-```
-
-### 2. Validation Chain
-```
-OrderRequest
+OrderService.place_order():
+    1. validate_order_request()  — input checks
+    2. get_mark_price()          — fetch current price (MARKET orders)
+    3. notional check            — qty × price ≥ 100 USDT?
+    4. api_client.place_order()  — sign, send, inspect response
     ↓
-validate_symbol() ← Check format, boundaries
-    ↓
-validate_side() ← Check BUY/SELL
-    ↓
-validate_order_type() ← Check market/limit/stop
-    ↓
-validate_quantity() ← Check Decimal range
-    ↓
-validate_price() ← Check if required & valid
-    ↓
-validate_stop_price() ← Check if required & valid
-    ↓
-Validation Passed ✓
+OrderResponse displayed + logged
 ```
 
-### 3. Order Placement
-```
-OrderRequest
-    ↓
-format_order_request() ← Display summary
-    ↓
-place_order() ← Business logic
-    ↓
-BinanceAPIClient → HTTP POST
-    ↓
-Sign Request (HMAC-SHA256)
-    ↓
-Send to Binance
-    ↓
-Parse JSON Response
-    ↓
-OrderResponse
-    ↓
-Display Results
-    ↓
-Log Everything
-```
+## Error Handling
 
-### 4. Error Handling
-```
-Try to Place Order
-    ↓
-Catch ValidationError → Log & Display
-    ↓
-Catch API Error → Log & Display
-    ↓
-Catch Network Error → Log & Display
-    ↓
-Return (success: bool, message: str, response: OrderResponse)
-```
+Errors are caught at the appropriate layer and never silently swallowed:
 
-## Data Flow
+| Layer | Error Type | What happens |
+|-------|-----------|--------------|
+| Validation | Bad input | Returns early with details, no API call |
+| Notional | Too small | Returns early with suggested quantity |
+| API Client | HTTP 4xx/5xx | Raises `BinanceAPIError` with status, URL, body |
+| API Client | Empty / non-JSON body | Raises `BinanceAPIError` with diagnostics |
+| API Client | Timeout / network | Raises `RequestException` |
+| Order Service | Any exception | Catches, logs traceback, returns `(False, message, None)` |
 
-### Order Request to Response
+## Design Decisions
 
-```python
-# Input
---symbol BTCUSDT --side BUY --type MARKET --qty 0.001
+**Why dataclasses for OrderRequest / OrderResponse?**
+They give you type safety and a clean `.to_dict()` / `.to_summary()` without writing boilerplate.
 
-# Parse
-OrderRequest(
-    symbol="BTCUSDT",
-    side="BUY",
-    order_type="MARKET",
-    quantity=Decimal("0.001")
-)
+**Why Decimal instead of float?**
+Floats have rounding issues (e.g. `0.1 + 0.2 ≠ 0.3`). Financial calculations need exact precision, so everything uses `Decimal`.
 
-# Validate
-✓ Symbol format OK
-✓ Side valid (BUY)
-✓ Order type valid (MARKET)
-✓ Quantity in range (0.001)
+**Why a custom BinanceAPIError?**
+The original code crashed with a cryptic `json.JSONDecodeError` when Binance returned an empty body. `BinanceAPIError` captures the HTTP status, URL, and raw body so you can actually debug what went wrong.
 
-# API Call
-POST /fapi/v1/order
-{
-    "symbol": "BTCUSDT",
-    "side": "BUY",
-    "type": "MARKET",
-    "quantity": "0.001",
-    ...
-}
+**Why check notional locally?**
+Without it, the order gets sent to Binance and comes back with a vague "notional must be no smaller than 100" error. By checking locally first, we can give a better message and suggest the right quantity.
 
-# Response
-{
-    "orderId": 1234567890,
-    "status": "FILLED",
-    "executedQty": "0.001",
-    "avgPrice": "65432.10",
-    ...
-}
+## Extending the Bot
 
-# Output
-OrderResponse(
-    order_id=1234567890,
-    status="FILLED",
-    executed_qty=Decimal("0.001"),
-    avg_price=Decimal("65432.10"),
-    ...
-)
-```
-
-## Error Handling Strategy
-
-### Validation Errors (Pre-API)
-- **Handling**: Catch, log, display to user
-- **Exit**: Return immediately, don't call API
-- **Example**: Invalid symbol format
-
-### API Errors (From Binance)
-- **Handling**: Parse response, log error code, display message
-- **Exit**: Return error response
-- **Example**: Insufficient balance
-
-### Network Errors
-- **Handling**: Catch exceptions, log details, display generic message
-- **Exit**: Return error response
-- **Example**: Connection timeout
-
-### System Errors (Unexpected)
-- **Handling**: Log full traceback, display generic message
-- **Exit**: Return error response
-- **Example**: JSON parsing failure
-
-## Design Patterns
-
-### 1. Dependency Injection
-```python
-class OrderService:
-    def __init__(self, api_client: BinanceAPIClient):
-        self.api_client = api_client
-```
-
-**Benefit**: Easy testing, loose coupling
-
-### 2. Data Classes
-```python
-@dataclass
-class OrderRequest:
-    symbol: str
-    side: str
-    order_type: str
-    quantity: Decimal
-```
-
-**Benefit**: Type safety, immutable data
-
-### 3. Enums
-```python
-class OrderType(Enum):
-    MARKET = "MARKET"
-    LIMIT = "LIMIT"
-```
-
-**Benefit**: Type-safe constants
-
-### 4. Static Validation
-```python
-class InputValidator:
-    @staticmethod
-    def validate_symbol(symbol: str) -> Tuple[bool, str]:
-        ...
-```
-
-**Benefit**: Utility class, no state needed
-
-### 5. Tuple Returns for Status
-```python
-def validate_xxx() -> Tuple[bool, str]:
-    return (is_valid, error_message)
-```
-
-**Benefit**: Simple, explicit status indication
-
-## Extensibility Points
-
-### Add New Order Type
-
-1. **Update Validation** (validation.py):
-```python
-class OrderType(Enum):
-    STOP_LIMIT = "STOP_LIMIT"  # Add new type
-```
-
-2. **Update Service** (order_service.py):
-```python
-if request.order_type.upper() == OrderType.STOP_LIMIT.value:
-    if not request.price:
-        errors.append("Price: Required for STOP_LIMIT orders")
-```
-
-3. **Update API Client** (api_client.py):
-```python
-if order_type.upper() in ["STOP_LIMIT"]:
-    if not stop_price:
-        raise ValueError("Stop price required")
-    params["stopPrice"] = str(stop_price)
-```
-
-### Add New API Endpoint
-
-1. Add method to `BinanceAPIClient`:
-```python
-def place_multi_order(self, orders: List[Dict]) -> Dict:
-    return self._make_request("POST", "/fapi/v1/batchOrders", 
-                             params=orders, signed=True)
-```
-
-2. Update service layer to use new method
-
-### Add New Validation
-
-```python
-@staticmethod
-def validate_notional(quantity: Decimal, price: Decimal) -> Tuple[bool, str]:
-    """Validate minimum notional value."""
-    notional = quantity * price
-    if notional < Decimal("10"):
-        return False, "Minimum notional is 10 USDT"
-    return True, ""
-```
-
-## Performance Considerations
-
-### Network
-- **Timeout**: 10 seconds per request
-- **Rate Limits**: Respect Binance limits (1200 weight/min)
-- **Retries**: Exponential backoff for transient errors
-
-### Logging
-- **File Handler**: Rotating at 10MB
-- **Storage**: 5 backup files (50MB total)
-- **Performance**: Minimal overhead, async safe
-
-### Precision
-- **Decimal Class**: Precise financial calculations
-- **String Serialization**: No float rounding errors
-
-## Security Considerations
-
-### API Key Storage
-- **Method**: Environment variables (.env)
-- **Protection**: Never log API secret
-- **Access**: Only for instantiation
-
-### HMAC Signing
-- **Algorithm**: SHA256
-- **Payload**: Timestamp-based to prevent replay
-- **Header**: X-MBX-APIKEY for authentication
-
-### Input Validation
-- **Layer**: Applied at service level before API call
-- **Coverage**: All user inputs validated
-- **Errors**: Detailed validation feedback without exposing system info
-
-### Error Messages
-- **User-Facing**: Clear but generic (no secrets)
-- **File Log**: Detailed info for debugging
-- **Console**: Appropriate level of verbosity
-
-## Testing Strategy
-
-### Unit Tests (Recommended)
-```python
-def test_validate_symbol_valid():
-    assert InputValidator.validate_symbol("BTCUSDT") == (True, "")
-
-def test_validate_symbol_invalid_length():
-    is_valid, msg = InputValidator.validate_symbol("BTC")
-    assert not is_valid
-    assert "length" in msg.lower()
-```
-
-### Integration Tests (Recommended)
-```python
-def test_place_market_order_success():
-    client = BinanceAPIClient()
-    service = OrderService(client)
-    request = OrderRequest(...)
-    success, msg, response = service.place_order(request)
-    assert success
-    assert response.order_id > 0
-```
-
-### Manual Testing
-```bash
-# Test market order
-python main.py --symbol BTCUSDT --side BUY --type MARKET --qty 0.001
-
-# Test validation error
-python main.py --symbol BTC --side BUY --type MARKET --qty 0.001
-
-# Test limit order
-python main.py --symbol ETHUSDT --side SELL --type LIMIT --qty 1 --price 3500
-```
-
-## Configuration
-
-### Binance Constants
-- **Base URL**: https://testnet.binancefuture.com
-- **Version**: FAPI v1/v2
-- **Symbol Range**: 6-12 characters, alphanumeric
-
-### Order Constraints
-- **Min Quantity**: 0.001
-- **Max Quantity**: 999,999,999
-- **Min Price**: 0.00000001
-- **Time in Force**: GTC, IOC, FOK, GTX
-- **Position Sides**: BOTH, LONG, SHORT
-
-### HTTP Constraints
-- **Timeout**: 10 seconds
-- **Max Retries**: 3 (for transient errors)
-- **Headers**: Accept JSON, User-Agent
+- **New order type**: add to `OrderType` enum in `validation.py`, handle in `order_service.py` and `api_client.py`
+- **New API endpoint**: add a method to `BinanceAPIClient` — it just calls `_make_request()`
+- **New validation rule**: add a `@staticmethod` to `InputValidator`
+- **New CLI option**: add to the argument parser in `cli.py`
 
 ---
 
-**Document Version**: 1.0
-**Last Updated**: 2026-02-19
-**Status**: Complete ✅
+**Last Updated**: 2026-02-20
